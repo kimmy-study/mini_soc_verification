@@ -1,0 +1,11 @@
+simv
+simv.daidir/
+csrc/
+verdiLog/
+sysBusyPLog/
+inter.fsdb*
+*.fsdb
+*.log
+novas.conf
+novas.rc
+ucli.key
