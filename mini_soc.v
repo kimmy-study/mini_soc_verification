@@ -1,27 +1,25 @@
 `timescale 1ns/1ps
 
 // ============================================================
-// 1. Boot ROM：存放 CPU 上电后要执行的软件固件（32 条指令）
+// 1. Boot ROM：扩容至 64 条指令
 // ============================================================
 module boot_rom (
-  input  wire [4:0]  pc,
+  input  wire [5:0]  pc,
   output wire [31:0] instr
 );
-  reg [31:0] mem [0:31];
+  reg [31:0] mem [0:63];
   assign instr = mem[pc];
 endmodule
 
 // ============================================================
-// 2. 极简 32 位 CPU：支持 6 条真实指令（LUI/ADDI/SW/LW/BNE/HALT）
-//    指令格式：[31:28]操作码 | [27:24]目标寄存器rd | [23:20]源寄存器rs | [15:0]立即数
+// 2. 极简 32 位 CPU（升级：SW/LW 支持偏移地址，新增 BEQ 轮询指令）
+//    指令格式：[31:28]op | [27:24]rd | [23:20]rs | [19:16]0 | [15:0]imm
 // ============================================================
 module tiny_cpu (
   input  wire        clk,
   input  wire        rst_n,
-  // 取指接口（连 Boot ROM）
-  output reg  [4:0]  pc,
+  output reg  [5:0]  pc,
   input  wire [31:0] instr,
-  // 数据总线主接口（Master，连片上互连）
   output reg         bus_req,
   output reg         bus_we,
   output reg  [31:0] bus_addr,
@@ -32,7 +30,7 @@ module tiny_cpu (
   localparam S_FETCH = 1'b0, S_BUS = 1'b1;
 
   reg        state;
-  reg [31:0] r [0:3];   // 4 个通用寄存器：r0 恒为 0，r1~r3 自由使用
+  reg [31:0] r [0:3];
   reg [1:0]  lw_rd;
 
   wire [3:0]  op  = instr[31:28];
@@ -42,50 +40,59 @@ module tiny_cpu (
 
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      pc <= 5'd0; state <= S_FETCH;
+      pc <= 6'd0; state <= S_FETCH;
       bus_req <= 1'b0; bus_we <= 1'b0; bus_addr <= 32'd0; bus_wdata <= 32'd0;
       lw_rd <= 2'd0;
       r[0] <= 32'd0; r[1] <= 32'd0; r[2] <= 32'd0; r[3] <= 32'd0;
     end else if (state == S_FETCH) begin
       case (op)
-        4'h1: begin // LUI：把 16 位立即数放进高 16 位
+        4'h1: begin // LUI rd, imm
           if (rd != 2'd0) r[rd] <= {imm, 16'h0000};
-          pc <= pc + 5'd1;
+          pc <= pc + 6'd1;
         end
-        4'h2: begin // ADDI：r[rd] = r[rs] + imm
+        4'h2: begin // ADDI rd, rs, imm
           if (rd != 2'd0) r[rd] <= r[rs] + {16'h0000, imm};
-          pc <= pc + 5'd1;
+          pc <= pc + 6'd1;
         end
-        4'h3: begin // SW：向总线地址 r[rs] 写入数据 r[rd]
-          bus_req <= 1'b1; bus_we <= 1'b1;
-          bus_addr <= r[rs]; bus_wdata <= r[rd];
-          state <= S_BUS;
+        4'h3: begin // SW rd, imm(rs) -> 向地址 (r[rs] + imm) 写 r[rd]
+          bus_req   <= 1'b1;
+          bus_we    <= 1'b1;
+          bus_addr  <= r[rs] + {16'h0000, imm};
+          bus_wdata <= r[rd];
+          state     <= S_BUS;
         end
-        4'h4: begin // LW：从总线地址 r[rs] 读数据到 r[rd]
-          bus_req <= 1'b1; bus_we <= 1'b0;
-          bus_addr <= r[rs]; lw_rd <= rd;
-          state <= S_BUS;
+        4'h4: begin // LW rd, imm(rs) -> 从地址 (r[rs] + imm) 读入 r[rd]
+          bus_req  <= 1'b1;
+          bus_we   <= 1'b0;
+          bus_addr <= r[rs] + {16'h0000, imm};
+          lw_rd    <= rd;
+          state    <= S_BUS;
         end
-        4'h5: begin // BNE：如果 r[rd] != r[rs]，跳转到新 PC
-          if (r[rd] != r[rs]) pc <= instr[4:0];
-          else                pc <= pc + 5'd1;
+        4'h5: begin // BNE rd, rs, target_pc
+          if (r[rd] != r[rs]) pc <= instr[5:0];
+          else                pc <= pc + 6'd1;
         end
-        4'hF: pc <= pc;          // HALT：停机
-        default: pc <= pc + 5'd1;
+        4'h6: begin // BEQ rd, rs, target_pc（新增：用于轮询等待状态位）
+          if (r[rd] == r[rs]) pc <= instr[5:0];
+          else                pc <= pc + 6'd1;
+        end
+        4'hF: pc <= pc; // HALT
+        default: pc <= pc + 6'd1;
       endcase
-    end else begin // S_BUS：等待总线从设备应答
+    end else begin // S_BUS
       if (bus_ready) begin
         if (!bus_we && lw_rd != 2'd0) r[lw_rd] <= bus_rdata;
-        bus_req <= 1'b0; bus_we <= 1'b0;
-        pc <= pc + 5'd1;
-        state <= S_FETCH;
+        bus_req <= 1'b0;
+        bus_we  <= 1'b0;
+        pc      <= pc + 6'd1;
+        state   <= S_FETCH;
       end
     end
   end
 endmodule
 
 // ============================================================
-// 3. 片上 SRAM（64 x 32-bit，挂在地址 0x0000_0000）
+// 3. 片上 SRAM（0x0000_0000 ~ 0x0000_00FF）
 // ============================================================
 module sram (
   input  wire        clk,
@@ -97,7 +104,7 @@ module sram (
   output wire [31:0] rdata
 );
   reg [31:0] mem [0:63];
-  assign rdata = mem[addr[7:2]]; // 32 位按字节编址，右移 2 位取字索引
+  assign rdata = mem[addr[7:2]];
 
   always @(posedge clk) begin
     if (sel && req && we) mem[addr[7:2]] <= wdata;
@@ -105,24 +112,104 @@ module sram (
 endmodule
 
 // ============================================================
-// 4. SoC 顶层：把 CPU、ROM、SRAM 通过总线地址译码器拼成完整芯片
+// 4. 新增：真实定时器外设（0x1000_0000 ~ 0x1000_000F）
+// ============================================================
+module simple_timer (
+  input  wire        clk,
+  input  wire        rst_n,
+  input  wire        sel,
+  input  wire        req,
+  input  wire        we,
+  input  wire [31:0] addr,
+  input  wire [31:0] wdata,
+  output reg  [31:0] rdata
+);
+  localparam ADDR_CTRL = 4'h0; // 0x00: [0] EN (RW)
+  localparam ADDR_LOAD = 4'h4; // 0x04: 重装值 (RW)
+  localparam ADDR_VAL  = 4'h8; // 0x08: 当前值 (RO 只读)
+  localparam ADDR_STAT = 4'hC; // 0x0C: [0] DONE 溢出标志 (W1C 写1清零)
+
+  reg        reg_en;
+  reg [31:0] reg_load;
+  reg [31:0] reg_val;
+  reg        reg_done;
+
+  wire wr_en = sel && req && we;
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      reg_en   <= 1'b0;
+      reg_load <= 32'd0;
+      reg_val  <= 32'd0;
+      reg_done <= 1'b0;
+    end else begin
+      // 1. 硬件倒计时逻辑
+      if (reg_en) begin
+        if (reg_val > 32'd1) begin
+          reg_val <= reg_val - 32'd1;
+        end else begin
+          reg_val  <= 32'd0;
+          reg_done <= 1'b1; // 倒计时结束，置位状态标志
+          reg_en   <= 1'b0; // 单次模式自动停止
+        end
+      end
+
+      // 2. 总线写寄存器逻辑
+      if (wr_en) begin
+        case (addr[3:0])
+          ADDR_CTRL: reg_en <= wdata[0];
+          ADDR_LOAD: begin
+            reg_load <= wdata;
+            reg_val  <= wdata; // 写重装值时同步载入当前计数值
+          end
+          ADDR_VAL:  ;         // RO 只读属性：直接忽略软件写操作
+          ADDR_STAT: begin
+            if (wdata[0]) reg_done <= 1'b0; // W1C：仅写 1 清零，写 0 保持不变
+          end
+          default: ;
+        endcase
+      end
+    end
+  end
+
+  // 寄存器读多路复用
+  always @(*) begin
+    case (addr[3:0])
+      ADDR_CTRL: rdata = {31'd0, reg_en};
+      ADDR_LOAD: rdata = reg_load;
+      ADDR_VAL:  rdata = reg_val;
+      ADDR_STAT: rdata = {31'd0, reg_done};
+      default:   rdata = 32'd0;
+    endcase
+  end
+endmodule
+
+// ============================================================
+// 5. SoC 顶层：精准地址译码 + 挂载 Timer + 总线错误信号 bus_err
 // ============================================================
 module mini_soc (
   input wire clk,
   input wire rst_n
 );
-  wire [4:0]  pc;
+  wire [5:0]  pc;
   wire [31:0] instr;
   wire        bus_req, bus_we;
-  wire [31:0] bus_addr, bus_wdata, bus_rdata, sram_rdata;
+  wire [31:0] bus_addr, bus_wdata, bus_rdata;
+  wire [31:0] sram_rdata, timer_rdata;
 
-  // --- 片上总线地址译码器（Address Decoder）---
-  wire sram_sel  = (bus_addr[31:16] == 16'h0000); // 0x0000_xxxx -> SRAM
-  wire ctrl_sel  = (bus_addr[31:16] == 16'h2000); // 0x2000_xxxx -> SIM_CTRL
+  // --- 片上总线精准地址译码器 ---
+  wire sram_sel  = (bus_addr[31:8] == 24'h0000_00);  // 0x0000_0000 ~ 0x0000_00FF
+  wire timer_sel = (bus_addr[31:4] == 28'h1000_000); // 0x1000_0000 ~ 0x1000_000F
+  wire ctrl_sel  = (bus_addr       == 32'h2000_0000);// 0x2000_0000
   wire bus_ready = 1'b1;
 
-  // 读数据多路复用（Mux）
-  assign bus_rdata = sram_sel ? sram_rdata : 32'h0000_0000;
+  // 非法地址译码错误（类似 AXI DECERR / APB PSLVERR）
+  wire bus_err   = bus_req && !(sram_sel || timer_sel || ctrl_sel);
+
+  // 读数据多路复用：未命中任何外设时，由默认错误从设备返回 0xBAD0_ADD0
+  assign bus_rdata = sram_sel  ? sram_rdata  :
+                     timer_sel ? timer_rdata :
+                     32'hBAD0_ADD0;
 
   boot_rom u_rom (.pc(pc), .instr(instr));
 
@@ -137,5 +224,11 @@ module mini_soc (
   sram u_sram (
     .clk(clk), .sel(sram_sel), .req(bus_req), .we(bus_we),
     .addr(bus_addr), .wdata(bus_wdata), .rdata(sram_rdata)
+  );
+
+  simple_timer u_timer (
+    .clk(clk), .rst_n(rst_n),
+    .sel(timer_sel), .req(bus_req), .we(bus_we),
+    .addr(bus_addr), .wdata(bus_wdata), .rdata(timer_rdata)
   );
 endmodule
